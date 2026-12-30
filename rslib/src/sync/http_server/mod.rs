@@ -106,10 +106,7 @@ impl SimpleServer {
         let user_id = if let Some(id) = cached_user_id {
             id
         } else {
-            let id = self
-                .verify_hkey(&hkey)
-                .await
-                .or_forbidden("invalid or expired token")?;
+            let id = self.verify_hkey(&hkey).await?;
             let mut state = self.state.lock().unwrap();
             // Remove any stale hkeys that pointed to the same user.
             state.hkey_map.retain(|_, v| v != &id);
@@ -135,7 +132,10 @@ impl SimpleServer {
         op(user, req)
     }
 
-    async fn verify_hkey(&self, hkey: &str) -> Option<String> {
+    /// Asks the app which user a key belongs to. Only a key the app has turned
+    /// down is forbidden: Anki removes its sync login on a 403, so any other
+    /// problem has to be a server error.
+    async fn verify_hkey(&self, hkey: &str) -> HttpResult<String> {
         #[derive(serde::Deserialize)]
         struct VerifyResponse {
             user_id: String,
@@ -148,13 +148,20 @@ impl SimpleServer {
             .header("X-Internal-Secret", &self.auth_secret)
             .send()
             .await
-            .ok()?;
+            .or_internal_err("failed to contact auth server")?;
 
-        if !resp.status().is_success() {
-            return None;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED && is_json(&resp) {
+            return None.or_forbidden("invalid or expired token");
+        }
+        if !status.is_success() {
+            return None.or_internal_err(format!("auth server answered {status} for a sync key"));
         }
 
-        resp.json::<VerifyResponse>().await.ok().map(|r| r.user_id)
+        resp.json::<VerifyResponse>()
+            .await
+            .map(|r| r.user_id)
+            .or_internal_err("invalid response from auth server")
     }
 
     pub(in crate::sync) async fn get_host_key(
@@ -294,4 +301,144 @@ impl SimpleServer {
     }
 }
 
+/// The app answers 401 both for a wrong sync key (as JSON) and for a wrong
+/// X-Internal-Secret (as plain text). The second is our own setup mistake.
+fn is_json(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("json"))
+}
+
 pub type ServerFuture = Pin<Box<dyn Future<Output = error::Result<(), std::io::Error>> + Send>>;
+
+#[cfg(test)]
+mod test {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tempfile::tempdir;
+    use tempfile::TempDir;
+    use wiremock::matchers::header;
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+
+    use super::*;
+    use crate::sync::version::SyncVersion;
+
+    const TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// A sync server that hasn't seen any key yet, and the app it asks.
+    async fn setup() -> (SimpleServer, MockServer, TempDir) {
+        let app = MockServer::start().await;
+        let folder = tempdir().unwrap();
+        let mut server = SimpleServer::new(folder.path(), app.uri(), "secret".into()).unwrap();
+        server.http_client = reqwest::Client::builder().timeout(TIMEOUT).build().unwrap();
+        (server, app, folder)
+    }
+
+    async fn answer(app: &MockServer, response: ResponseTemplate) {
+        app.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/internal/sync/verify"))
+            .and(header("Authorization", "Bearer key"))
+            .and(header("X-Internal-Secret", "secret"))
+            .respond_with(response)
+            .mount(app)
+            .await;
+    }
+
+    fn valid_key() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({ "user_id": "user-1" }))
+    }
+
+    /// What the app answers for a key it doesn't know.
+    fn wrong_key() -> ResponseTemplate {
+        ResponseTemplate::new(401).set_body_raw(
+            r#"{"title":"Unauthorized","status":401}"#,
+            "application/problem+json",
+        )
+    }
+
+    async fn sync(server: &SimpleServer) -> Result<String, StatusCode> {
+        let req = SyncRequest::<()>::from_data(
+            vec![],
+            "key".into(),
+            String::new(),
+            Ipv4Addr::LOCALHOST.into(),
+            SyncVersion::latest(),
+        );
+        server
+            .with_authenticated_user(req, |user, _req| Ok(user.name.clone()))
+            .await
+            .map_err(|err| err.code)
+    }
+
+    /// Anki removes the student's sync login on a 403, so our own problems must
+    /// not look like one, and the same key has to work once they're over.
+    async fn is_temporary(response: ResponseTemplate) {
+        let (server, app, _folder) = setup().await;
+        answer(&app, response).await;
+        assert_eq!(sync(&server).await, Err(StatusCode::INTERNAL_SERVER_ERROR));
+
+        answer(&app, valid_key()).await;
+        assert_eq!(sync(&server).await, Ok("user-1".into()));
+    }
+
+    #[tokio::test]
+    async fn app_error_is_temporary() {
+        is_temporary(ResponseTemplate::new(500)).await;
+        is_temporary(ResponseTemplate::new(503)).await;
+    }
+
+    #[tokio::test]
+    async fn app_timeout_is_temporary() {
+        is_temporary(valid_key().set_delay(TIMEOUT * 3)).await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_answer_is_temporary() {
+        is_temporary(ResponseTemplate::new(200).set_body_string("<html>")).await;
+        is_temporary(ResponseTemplate::new(200).set_body_json(json!({}))).await;
+    }
+
+    /// The app also answers 401 when our own secret is wrong, but as plain text.
+    #[tokio::test]
+    async fn wrong_secret_is_not_a_wrong_key() {
+        is_temporary(ResponseTemplate::new(401).set_body_string("Unauthorized\n")).await;
+    }
+
+    /// From something in between, like a firewall. The app never sends these.
+    #[tokio::test]
+    async fn other_refusals_are_temporary() {
+        is_temporary(ResponseTemplate::new(403)).await;
+        is_temporary(ResponseTemplate::new(429)).await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_app_is_a_server_error() {
+        let (mut server, _app, _folder) = setup().await;
+        server.auth_base_url = "http://127.0.0.1:1".into();
+        assert_eq!(sync(&server).await, Err(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[tokio::test]
+    async fn wrong_key_is_forbidden() {
+        let (server, app, _folder) = setup().await;
+        answer(&app, wrong_key()).await;
+        assert_eq!(sync(&server).await, Err(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn valid_key_is_remembered() {
+        let (server, app, _folder) = setup().await;
+        answer(&app, valid_key()).await;
+        assert_eq!(sync(&server).await, Ok("user-1".into()));
+        assert_eq!(sync(&server).await, Ok("user-1".into()));
+        assert_eq!(app.received_requests().await.unwrap().len(), 1);
+    }
+}
